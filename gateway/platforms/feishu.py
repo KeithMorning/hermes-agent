@@ -143,6 +143,8 @@ from gateway.status import acquire_scoped_lock, release_scoped_lock
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
+from .feishu_keywords import FeishuKeywordTracker
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -1471,6 +1473,7 @@ class FeishuAdapter(BasePlatformAdapter):
         # Exec approval button state (approval_id → {session_key, message_id, chat_id})
         self._approval_state: Dict[int, Dict[str, str]] = {}
         self._approval_counter = itertools.count(1)
+        self._keyword_tracker = FeishuKeywordTracker()
         # Update prompt button state (prompt_id → {session_key, message_id, chat_id})
         self._update_prompt_state: Dict[int, Dict[str, str]] = {}
         self._update_prompt_counter = itertools.count(1)
@@ -3988,7 +3991,8 @@ class FeishuAdapter(BasePlatformAdapter):
             # Step 4 covers mention enforcement for groups when require_mention
             # is on; check here only on paths step 4 won't reach.
             if mode == "mentions" and not require_mention and not self._mentions_self(message):
-                return "bot_not_mentioned"
+                if not self._keyword_tracker.admit(message, chat_id):
+                    return "bot_not_mentioned"
 
         if not is_group:
             return None
@@ -3998,7 +4002,8 @@ class FeishuAdapter(BasePlatformAdapter):
         ):
             return "group_policy_rejected"
         if require_mention and not self._mentions_self(message):
-            return "group_policy_rejected"
+            if not self._keyword_tracker.admit(message, chat_id):
+                return "group_policy_rejected"
         return None
 
     def _require_mention_for(self, chat_id: str) -> bool:
