@@ -143,7 +143,7 @@ from gateway.status import acquire_scoped_lock, release_scoped_lock
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
-from .feishu_keywords import FeishuKeywordTracker
+from .feishu_keywords import FeishuKeywordTracker, resolve_identity
 
 logger = logging.getLogger(__name__)
 
@@ -3799,6 +3799,11 @@ class FeishuAdapter(BasePlatformAdapter):
         display_name = await self._resolve_sender_name_from_api(
             name_lookup_id, is_bot=is_bot,
         )
+        # Override with known-user mapping so the system prompt always
+        # shows the correct family identity.
+        known = resolve_identity(primary_id or "")
+        if known:
+            display_name = known
         return {
             "user_id": primary_id,
             "user_name": display_name,

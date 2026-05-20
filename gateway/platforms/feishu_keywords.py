@@ -91,3 +91,24 @@ class FeishuKeywordTracker:
 
     def __init__(self) -> None:
         self._recent_chats: Dict[str, float] = {}  # chat_id → last-hit timestamp
+
+
+# ── identity mapping ────────────────────────────────────────────────────────
+# Hardcoded mapping from Feishu open_id / user_id to display name.
+# Takes precedence over the Lark contact API — so the system prompt
+# always shows the correct identity regardless of API success/failure.
+
+FEISHU_KNOWN_USERS: Dict[str, str] = {
+    "ou_d791f41a01b5a0d089f690a70aa6c684": "Keith（咩咩爸爸）",
+    "ou_c1d2fea8c96464ea47a4216e51c9e9c9": "咩咩",
+    "ou_796749162e893dd061c220e37d5d0850": "Rita（咩咩妈妈）",
+}
+
+
+def resolve_identity(open_id: str) -> Optional[str]:
+    """Return the known display name for *open_id*, or None if unmapped."""
+    if open_id:
+        for known_id, name in FEISHU_KNOWN_USERS.items():
+            if open_id.strip() == known_id:
+                return name
+    return None
