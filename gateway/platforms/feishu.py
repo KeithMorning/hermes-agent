@@ -3801,7 +3801,7 @@ class FeishuAdapter(BasePlatformAdapter):
         )
         # Override with known-user mapping so the system prompt always
         # shows the correct family identity.
-        known = resolve_identity(primary_id or "")
+        known = resolve_identity(open_id or "") or resolve_identity(user_id or "")
         if known:
             display_name = known
         return {
