@@ -99,9 +99,9 @@ class FeishuKeywordTracker:
 # always shows the correct identity regardless of API success/failure.
 
 FEISHU_KNOWN_USERS: Dict[str, str] = {
-    "ou_d791f41a01b5a0d089f690a70aa6c684": "Keith（咩咩爸爸）",
+    "ou_d791f41a01b5a0d089f690a70aa6c684": "Keith（爸爸）",
     "ou_c1d2fea8c96464ea47a4216e51c9e9c9": "咩咩",
-    "ou_796749162e893dd061c220e37d5d0850": "Rita（咩咩妈妈）",
+    "ou_796749162e893dd061c220e37d5d0850": "Rita（妈妈）",
 }
 
 
