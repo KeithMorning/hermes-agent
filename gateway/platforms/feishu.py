@@ -164,6 +164,41 @@ _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
 _MENTION_RE = re.compile(r"@_user_\d+")
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
+_MARKDOWN_TABLE_BLOCK_RE = re.compile(
+    r"^\|.+\|\n\|[-| :]+\|\n(?:^\|.+\|\n?)+", re.MULTILINE
+)
+
+
+def _convert_markdown_tables_to_feishu_format(content: str) -> str:
+    """Convert standard markdown tables to Feishu native pipe format.
+
+    Feishu post 'md' elements render ``单元格\\|单元格`` tables but NOT
+    the standard ``| col | col |\\n|---|`` markdown syntax (those show as
+    blank or raw text).  This converter strips the leading/trailing pipes
+    and the separator row so the post md renderer picks them up.
+    """
+    if not _MARKDOWN_TABLE_RE.search(content):
+        return content
+
+    _SEP_RE = re.compile(r"^\|[\s\-:|]+\|$")
+
+    def _convert_one(match: re.Match) -> str:
+        block = match.group(0)
+        lines = block.strip().split("\n")
+        result = []
+        for raw in lines:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if _SEP_RE.match(stripped):
+                continue  # skip |---| separator row
+            # Strip leading |, trailing |, then join inner cells with \|
+            inner = stripped[1:-1] if stripped.startswith("|") and stripped.endswith("|") else stripped
+            cells = [c.strip() for c in inner.split("|")]
+            result.append("\\|".join(cells))
+        return "\n".join(result) + "\n\n"
+
+    return _MARKDOWN_TABLE_BLOCK_RE.sub(_convert_one, content)
 # ---------------------------------------------------------------------------
 # Media type sets and upload constants
 # ---------------------------------------------------------------------------
@@ -4294,12 +4329,6 @@ class FeishuAdapter(BasePlatformAdapter):
     # =========================================================================
 
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
-        # Feishu post-type 'md' elements do not render markdown tables; sending
-        # table content as post causes the message to appear blank on the client.
-        # Force plain text for anything that looks like a markdown table.
-        if _MARKDOWN_TABLE_RE.search(content):
-            text_payload = {"text": content}
-            return "text", json.dumps(text_payload, ensure_ascii=False)
         if _MARKDOWN_HINT_RE.search(content):
             return "post", _build_markdown_post_payload(content)
         text_payload = {"text": content}
