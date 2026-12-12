@@ -251,6 +251,13 @@ _FEISHU_WEBHOOK_ANOMALY_THRESHOLD = 25             # consecutive error responses
 _FEISHU_WEBHOOK_ANOMALY_TTL_SECONDS = 6 * 60 * 60  # anomaly tracker TTL (6 hours) — matches openclaw
 _FEISHU_CONVERSATION_WINDOW_SECONDS = 5 * 60      # 5-minute rolling window for conversation continuity
 
+# Pending-media buffer: group image/media messages that arrive without @mention
+# are buffered for this long.  If a qualifying trigger (@mention, keyword, or
+# recent-chat window) hits the same chat within this window, the buffered media
+# is replayed *before* the triggering message so the agent sees them in order.
+_FEISHU_PENDING_MEDIA_TTL_SECONDS = 5 * 60        # 5-minute buffer window
+_FEISHU_PENDING_MEDIA_MAX_PER_CHAT = 10           # cap buffered media per chat
+
 # Keywords that trigger bot response in group chats (no @mention required)
 _FEISHU_GROUP_TRIGGER_KEYWORDS = [
     "老师", "学习", "分析", "评估", "作业", "题目", "数学", "英语", "语文",
@@ -1509,6 +1516,10 @@ class FeishuAdapter(BasePlatformAdapter):
         self._approval_state: Dict[int, Dict[str, str]] = {}
         self._approval_counter = itertools.count(1)
         self._keyword_tracker = FeishuKeywordTracker()
+        # Pending-media buffer: chat_id → list of buffered media events awaiting trigger.
+        # See _buffer_pending_media / _drain_pending_media.
+        self._pending_media: Dict[str, List[tuple]] = {}  # chat_id → [(timestamp, data, sender, message_id)]
+        self._pending_media_lock = threading.Lock()
         # Update prompt button state (prompt_id → {session_key, message_id, chat_id})
         self._update_prompt_state: Dict[int, Dict[str, str]] = {}
         self._update_prompt_counter = itertools.count(1)
@@ -2453,8 +2464,61 @@ class FeishuAdapter(BasePlatformAdapter):
 
         reason = self._admit(sender, message)
         if reason is not None:
-            logger.debug("[Feishu] dropping inbound event: %s", reason)
+            raw_type = getattr(message, "message_type", "") or ""
+            chat_id = getattr(message, "chat_id", "") or ""
+            is_group = getattr(message, "chat_type", "p2p") != "p2p"
+
+            # --- Pending-media buffer (plan 2) ---
+            # Group image/media messages without @mention are buffered.
+            # When a subsequent qualifying message (@mention, keyword, recent-chat)
+            # arrives in the same chat, buffered media is replayed first.
+            if (
+                is_group
+                and reason == "group_policy_rejected"
+                and raw_type in ("image", "photo", "media", "file", "audio", "video")
+            ):
+                self._buffer_pending_media(chat_id, data, sender, message_id)
+                logger.info(
+                    "[Feishu] Buffered %s message (no @mention) id=%s chat=%s — "
+                    "will replay when a trigger message arrives within %ds",
+                    raw_type, message_id, chat_id, _FEISHU_PENDING_MEDIA_TTL_SECONDS,
+                )
+                return
+
+            logger.info(
+                "[Feishu] Dropping inbound event: reason=%s type=%s id=%s chat=%s",
+                reason, raw_type, message_id, chat_id,
+            )
             return
+
+        # --- Drain pending media (plan 2) ---
+        # This message passed _admit() (has @mention or keyword trigger).
+        # Replay any buffered media from the same chat *before* processing this message.
+        chat_id = getattr(message, "chat_id", "") or ""
+        drained = self._drain_pending_media(chat_id)
+        if drained:
+            logger.info(
+                "[Feishu] Replaying %d buffered media message(s) before trigger id=%s chat=%s",
+                len(drained), message_id, chat_id,
+            )
+            for buffered_data, buffered_sender in drained:
+                buffered_message = getattr(getattr(buffered_data, "event", None), "message", None)
+                buffered_msg_id = getattr(buffered_message, "message_id", None) or ""
+                buffered_chat_type = getattr(buffered_message, "chat_type", "p2p")
+                try:
+                    await self._process_inbound_message(
+                        data=buffered_data,
+                        message=buffered_message,
+                        sender_id=getattr(buffered_sender, "sender_id", None),
+                        chat_type=buffered_chat_type,
+                        message_id=buffered_msg_id,
+                        is_bot=_is_bot_sender(buffered_sender),
+                    )
+                except Exception:
+                    logger.warning(
+                        "[Feishu] Error replaying buffered media id=%s",
+                        buffered_msg_id, exc_info=True,
+                    )
 
         chat_type = getattr(message, "chat_type", "p2p")
         await self._process_inbound_message(
@@ -4052,6 +4116,51 @@ class FeishuAdapter(BasePlatformAdapter):
             return rule.require_mention
         return self._require_mention
 
+    # --- Pending-media buffer (plan 2) ----------------------------------------
+
+    def _buffer_pending_media(
+        self, chat_id: str, data: Any, sender: Any, message_id: str,
+    ) -> None:
+        """Buffer a media message that was rejected for lack of @mention.
+
+        The message is stored together with its raw event data and sender so it
+        can be fully replayed through ``_process_inbound_message`` when a
+        trigger message arrives in the same chat within the TTL window.
+        """
+        now = time.time()
+        with self._pending_media_lock:
+            buf = self._pending_media.setdefault(chat_id, [])
+            # Prune expired entries
+            buf[:] = [
+                (ts, d, s, mid) for ts, d, s, mid in buf
+                if now - ts < _FEISHU_PENDING_MEDIA_TTL_SECONDS
+            ]
+            # Enforce per-chat cap (drop oldest)
+            while len(buf) >= _FEISHU_PENDING_MEDIA_MAX_PER_CHAT:
+                buf.pop(0)
+            buf.append((now, data, sender, message_id))
+
+    def _drain_pending_media(self, chat_id: str) -> List[tuple]:
+        """Pop and return all buffered media for *chat_id*.
+
+        Returns a list of ``(data, sender)`` tuples ready for replay, or an
+        empty list if nothing is buffered or everything has expired.
+        """
+        if not chat_id:
+            return []
+        now = time.time()
+        with self._pending_media_lock:
+            buf = self._pending_media.pop(chat_id, None)
+            if not buf:
+                return []
+            # Filter out expired entries
+            valid = [
+                (data, sender)
+                for ts, data, sender, mid in buf
+                if now - ts < _FEISHU_PENDING_MEDIA_TTL_SECONDS
+            ]
+            return valid
+
     # --- Group policy ---------------------------------------------------------
 
     def _allow_group_message(
@@ -4777,16 +4886,41 @@ class FeishuAdapter(BasePlatformAdapter):
         return SimpleNamespace(request_body=request_body)
 
     @staticmethod
+    def _feishu_file_part(*, file_name: str, file: Any) -> Any:
+        """Wrap a file object as a MultipartEncoder-friendly part tuple.
+
+        The Lark SDK's ``Files.parse_form_data()`` leaves ``io.IOBase`` values
+        untouched, then ``lark_oapi.api.im.v1.resource.file.create`` feeds them
+        to ``requests_toolbelt.MultipartEncoder`` as a bare value. That renders
+        a part with no ``filename``/``Content-Type``, which Feishu's
+        ``/open-apis/im/v1/files`` endpoint answers with HTTP 500 (surfacing in
+        Hermes as "file upload missing file_key"). Returning a
+        ``(filename, fileobj, mimetype)`` tuple makes the encoder emit a proper
+        file part.
+        """
+        if isinstance(file, tuple):
+            return file
+        mimetype = mimetypes.guess_type(file_name)[0] or "application/octet-stream"
+        return (file_name, file, mimetype)
+
+    @staticmethod
     def _build_file_upload_body(*, file_type: str, file_name: str, file: Any) -> Any:
+        # The Lark SDK serializes CreateFileRequestBody by handing the raw file
+        # object straight to requests_toolbelt's MultipartEncoder without a
+        # filename/content-type part header. Feishu's upload endpoint rejects
+        # that shape (HTTP 500 "Internal Error" / missing file_key), so wrap it
+        # as a (filename, fileobj, mimetype) tuple that MultipartEncoder knows
+        # how to render. See _feishu_file_part().
+        file_part = FeishuAdapter._feishu_file_part(file_name=file_name, file=file)
         if "CreateFileRequestBody" in globals():
             return (
                 CreateFileRequestBody.builder()
                 .file_type(file_type)
                 .file_name(file_name)
-                .file(file)
+                .file(file_part)
                 .build()
             )
-        return SimpleNamespace(file_type=file_type, file_name=file_name, file=file)
+        return SimpleNamespace(file_type=file_type, file_name=file_name, file=file_part)
 
     @staticmethod
     def _build_file_upload_request(request_body: Any) -> Any:

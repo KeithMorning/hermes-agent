@@ -3527,7 +3527,12 @@ def resolve_provider_client(
             from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
 
             if is_native_gemini_base_url(base_url):
-                client = GeminiNativeClient(api_key=api_key, base_url=base_url)
+                gemini_kwargs: Dict[str, Any] = {}
+                gemini_proxy = os.environ.get("GEMINI_HTTPS_PROXY")
+                if gemini_proxy:
+                    import httpx
+                    gemini_kwargs["http_client"] = httpx.Client(proxy=gemini_proxy)
+                client = GeminiNativeClient(api_key=api_key, base_url=base_url, **gemini_kwargs)
                 logger.debug("resolve_provider_client: %s (%s)", provider, final_model)
                 return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
                         else (client, final_model))
